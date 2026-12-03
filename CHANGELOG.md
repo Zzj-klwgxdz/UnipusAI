@@ -2,6 +2,17 @@
 
 > 按日期倒序排列。更早的提交记录可查看 `git log`。
 
+## 26/12/3
+
+- `probe` 默认同时写脱敏 HTTP 记录 `reports/http/<groupId>.json`：保留 URL/状态/耗时/响应与请求结构，隐藏 cookie/token/openId/答案原文，可直接附到 issue
+- 新增 `probe <groupId> --raw`：额外写 `reports/private/<groupId>.json`，包含当前 U 校园平台的真实 cookie/jwt/refresh_token/密码/open_id；需输入 `YES` 或加 `--i-understand-risks` 确认，禁止提交/上传/分享，使用后删除
+- `probe --all-unknown` 每组写一份脱敏 HTTP 记录；批量扫描禁止 `--raw`
+- 新增启动环境检查（`env_check.rs`）：TUI 与 `run`/`group`/`debug`/`test-types`/`dump-text`/`transcribe`/`probe --submit` 启动时检测 FFmpeg 和 Whisper 模型，打印缺失项与后果
+- Windows 缺少 FFmpeg 时确认后自动下载 Gyan 9.1 essentials（SHA-256 校验），安装到 `%LOCALAPPDATA%\UnipusAI\tools\ffmpeg\bin` 并写入用户级 PATH（备份旧值、保留类型、去重）；macOS/Linux 只打印包管理器命令，不执行 `sudo`
+- Whisper 模型下载改为启动时确认后执行，支持 `.part` 临时文件、`HF_ENDPOINT`/官方源/`hf-mirror.com` 回退，以及低速自动切换镜像；只对已确认的模型允许本次进程懒下载，拒绝/失败/切换模型均不再自动下载
+- 探测常见 FFmpeg 安装位置（winget/Chocolatey/Scoop、Homebrew/MacPorts、`~/.local/bin` 等），已安装但不在 PATH 时直接使用绝对路径
+- `AGENTS.md` 增加 RAW 导出例外与二次确认、禁止静默下载依赖规则；`Readme.md`/`ARCHITECTURE.md` 同步说明
+
 ## 26/11/25
 
 - 同步帮助文案：`print_help` 与 TUI 内置帮助补充 `F1/F2/F3`、`chaoxing`/`zhihuishu` 子命令及当前数据库路径；`platform/mod.rs` 目录注释补齐知到实际文件（`login/cdp/solve`）

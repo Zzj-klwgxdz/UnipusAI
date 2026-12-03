@@ -5,6 +5,7 @@ pub mod core;
 pub mod db;
 pub mod dump;
 pub mod dump_text;
+pub mod env_check;
 pub mod llm;
 pub mod logging;
 pub mod platform;

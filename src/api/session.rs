@@ -100,6 +100,75 @@ impl Session {
         self.auth.read().map(|a| a.clone()).unwrap_or_default()
     }
 
+    /// 本次 `post_raw` 实际会携带的请求头快照（含真实凭证，仅供 raw 导出/排查）。
+    ///
+    /// 顺序与内容尽量贴近 `build_base_headers` + `post_raw_with_auth`；
+    /// 调用方必须在写默认报告前完成脱敏。
+    pub fn request_headers_snapshot(&self) -> Vec<(String, String)> {
+        let a = self.auth_snapshot();
+        let cookie = if a.cookie.is_empty() {
+            self.cfg.cookie.clone()
+        } else {
+            a.cookie
+        };
+        let authorization = if !a.jwt.is_empty() {
+            a.jwt
+        } else if let Some(jwt) = self.cfg.cookie_jwt() {
+            jwt
+        } else {
+            self.cfg.authorization.clone()
+        };
+        let open_id = if a.open_id.is_empty() {
+            self.cfg.open_id.clone()
+        } else {
+            a.open_id
+        };
+        let annotator = if a.annotator.is_empty() {
+            self.cfg.x_annotator_auth_token.clone()
+        } else {
+            a.annotator
+        };
+
+        let mut headers = Vec::new();
+        if !cookie.is_empty() {
+            headers.push(("cookie".to_string(), cookie));
+        }
+        if !authorization.is_empty() {
+            headers.push(("authorization".to_string(), authorization));
+        }
+        if !annotator.is_empty() {
+            headers.push(("x-annotator-auth-token".to_string(), annotator));
+        }
+        if !open_id.is_empty() {
+            headers.push(("u-openid".to_string(), open_id.clone()));
+            headers.push(("x-csrftoken".to_string(), open_id));
+        }
+        headers.push(("u-app-id".to_string(), "39".to_string()));
+        headers.push(("u-platform".to_string(), "2".to_string()));
+        if !self.cfg.u_school.is_empty() {
+            headers.push(("u-school".to_string(), self.cfg.u_school.clone()));
+        }
+        headers.push(("appid".to_string(), "undefined".to_string()));
+        headers.push((
+            "origin".to_string(),
+            "https://ucontent.unipus.cn".to_string(),
+        ));
+        headers.push((
+            "referer".to_string(),
+            "https://ucontent.unipus.cn/_explorationpc_default/pc.html".to_string(),
+        ));
+        headers.push(("user-agent".to_string(), default_ua()));
+        headers.push((
+            "accept".to_string(),
+            "application/json, text/plain, */*".to_string(),
+        ));
+        headers.push((
+            "content-type".to_string(),
+            "application/json; charset=UTF-8".to_string(),
+        ));
+        headers
+    }
+
     /// 把配置中的凭证同步进共享认证状态（配置更新后调用）。
     fn sync_auth(&self) {
         if let Ok(mut a) = self.auth.write() {

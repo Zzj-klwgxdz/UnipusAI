@@ -36,3 +36,9 @@ colored = "3.1.1"
 cbc = { version = "0.1", features = ["alloc"] }
 hmac = "0.12"
 sha2 = "0.10"
+dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+zip = { version = "7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

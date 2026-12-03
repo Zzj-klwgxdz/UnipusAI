@@ -18,7 +18,8 @@
 | ratatui / crossterm | 交互式 TUI（多平台标签页） |
 | tokio-util | CancellationToken 任务取消 |
 | whisper-candle-core / candle-core | 本地语音转写（纯 Rust） |
-| ureq | Whisper 模型下载（支持 HF_ENDPOINT 镜像） |
+| ureq | Whisper 模型/FFmpeg 下载（支持 HF_ENDPOINT 镜像与低速切换） |
+| dirs / zip / windows-registry | 跨平台目录解析、Windows 解压与用户级 PATH 写入 |
 | regex / ttf-parser / fontdue | 学习通测验题目字体解密 |
 | Chrome DevTools Protocol（CDP） | 知到浏览器辅助登录：自动填表并读取 Cookie |
 | time | 本地时间戳（日志/凭证有效期） |
@@ -36,7 +37,8 @@ src/
 ├── logging.rs         # 运行日志：logs/ 每次运行独立文件、3 天清理、TUI 静默
 ├── llm.rs             # OpenAI 兼容接口（重试、reasoning_content 兜底、投票）
 ├── solve.rs           # U 校园作答策略 + KNOWN_REPLY_TYPES
-├── probe.rs           # U 校园未适配题型检测、报告生成、前端 bundle 检索
+├── probe.rs           # U 校园未适配题型检测、报告、脱敏 HTTP/--raw 导出、前端 bundle 检索
+├── env_check.rs       # 启动依赖检查：FFmpeg 探测/Windows 安装、Whisper 模型确认下载与镜像回退
 ├── transcribe.rs      # 媒体转写：vtt 解析 + ffmpeg + whisper，本地缓存
 ├── reporter.rs        # CLI/TUI 共用事件（TaskDone/TaskSkipped/Score…）
 ├── dump_text.rs       # dump-text 全量抓取（CLI 与 TUI 共用）
@@ -174,12 +176,18 @@ config.json
 - 空 `reply_type` 的容器模块（video-popup/exit-ticket 等）按子题类型判断。
 - LLM 失败可按 `fallback_on_llm_failure` 随机/占位兜底。
 
-### 5.4 媒体转写（`transcribe.rs`）
+### 5.4 媒体转写与依赖检查（`transcribe.rs`、`env_check.rs`）
 
 - 模块既有媒体又无文本/字幕时触发。
 - vtt/srt 直接解析；音频/视频下载 → ffmpeg 转 16k 单声道 wav → 本地 whisper 转写。
-- 按 URL SHA1 缓存到 `.media_cache/`；Whisper 模型缓存在 `~/.cache/whisper-candle/`。
+- 按 URL SHA1 缓存到 `.media_cache/`；Whisper 模型缓存在 `~/.cache/whisper-candle/`（`HF_HOME`/`XDG_CACHE_HOME` 可覆盖）。
 - TUI 模式下静默第三方库输出（`logging::TUI_ACTIVE`）。
+- TUI 与 `run`/`group`/`debug`/`test-types`/`dump-text`/`transcribe`/`probe --submit` 启动时调用 `env_check`：
+  - FFmpeg 先查 `UNIPUSAI_FFMPEG`、程序目录、用户数据目录、PATH，再查 winget/Chocolatey/Scoop、Homebrew/MacPorts、`~/.local/bin` 等常见位置，并用 `ffmpeg -version` 验证。
+  - Windows 缺少 FFmpeg 时询问后下载 Gyan 9.1 essentials zip（SHA-256 校验），解压 `ffmpeg.exe` 到 `%LOCALAPPDATA%\UnipusAI\tools\ffmpeg\bin`，写入 `HKCU\Environment\Path`（保留值类型、去重、备份旧值）。
+  - macOS/Linux 不自动安装，只打印对应包管理器命令，不执行 `sudo`。
+  - Whisper 模型缺失且 `whisper_enabled=true` 时询问后下载 `.part` 临时文件；按 `HF_ENDPOINT`、官方源、`hf-mirror.com` 顺序回退，10s 预热后 20s 窗口低于 100 KB/s 自动切换；用户拒绝、下载失败或运行中切换到其他未确认模型时，不再自动下载。
+  - `whisper_enabled=false` 时只检测并提示，不下载任何依赖；非交互终端也不会自动下载。
 
 ### 5.5 提交与判分（`api/submit.rs`、`core/runner.rs`）
 
@@ -197,7 +205,9 @@ config.json
 - `detect`：有子题且模块/子题 replyType 不在已知表即判定未适配；空 replyType 容器看子题类型。
 - `run`/`group`/TUI 遇到未适配题型：生成 `reports/<题型>__<groupId>.md` 并跳过（不调 LLM、不提交）。
 - 报告内容：完整解密 JSON、模块/子题概览、解析器未消费字段、拟提交 payload、适配检查清单；`--submit` 可附服务端响应；`--bundle` 可检索 ucontent 前端 bundle。
-- `probe --all-unknown` 从当前账号库筛选未通过且题型未知的任务组批量生成报告。
+- `probe` 同时写脱敏 HTTP 记录 `reports/http/<groupId>.json`：请求头/请求体/响应按敏感键与 `answer`/`thirdPartyJudges` 递归脱敏；干跑时 `response` 为 null。
+- `probe --raw` 额外写 `reports/private/<groupId>.json`：包含当前 U 校园平台的 `UnipusConfig` 与运行时 jwt/refresh_token/annotator，需二次确认；该文件不得提交或分享。
+- `probe --all-unknown` 从当前账号库筛选未通过且题型未知的任务组批量生成报告，并为每组写脱敏 HTTP 记录；批量扫描不允许 `--raw`。
 
 ### 5.7 讨论区（`api/bbs.rs`）
 
@@ -255,8 +265,12 @@ BBS 成功返回 `code=1`（非 0）；`class_id`/`curricula_id` 为必填。
 | `dump_text/chaoxing.db` | 学习通测验结果 |
 | `logs/unipus-*.log` | 运行日志，保留 3 天 |
 | `reports/` | 未适配题型探针报告 |
+| `reports/http/` | probe 脱敏 HTTP 记录 |
+| `reports/private/` | probe --raw 原始凭证记录（禁止分享） |
 | `.media_cache/` | 转写结果（URL SHA1 命名） |
-| `~/.cache/whisper-candle/` | Whisper 模型 |
+| `~/.cache/whisper-candle/` | Whisper 模型（`HF_HOME` 可改路径，`HF_ENDPOINT` 可改下载源） |
+| `%LOCALAPPDATA%\UnipusAI\tools\ffmpeg\bin\` | Windows 自动安装的 FFmpeg |
+| `%LOCALAPPDATA%\UnipusAI\backup\path-*.txt` | Windows 用户 PATH 修改前备份 |
 | `assets/font_ref.bin` | 学习通字体解密必需资产 |
 
 ## 8. 构建、测试与开发注意事项

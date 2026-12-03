@@ -56,6 +56,7 @@ async fn main() -> Result<()> {
         #[cfg(not(debug_assertions))]
         wait_any_key()?;
         let cfg = Config::load(&config_path)?;
+        UnipusAI::env_check::startup_check(cfg.whisper_enabled, &cfg.whisper_model);
         let mut session = Session::new(cfg, config_path)?;
         // 离线可用：登录失败仅提示，仍进入 TUI（任务树来自本地数据库）
         if let Err(e) = UnipusAI::api::login::ensure_login(&mut session).await {
@@ -126,6 +127,17 @@ async fn main() -> Result<()> {
     if cmd == "annotator" {
         cmd_annotator(&mut session, &args[2..]).await?;
         return Ok(());
+    }
+
+    // 语音转写相关命令在启动时检查 FFmpeg/Whisper 模型；用户确认后才下载
+    let probe_submit = cmd == "probe" && args[2..].iter().any(|arg| arg == "--submit");
+    if probe_submit
+        || matches!(
+            cmd,
+            "run" | "group" | "debug" | "test-types" | "dump-text" | "transcribe"
+        )
+    {
+        UnipusAI::env_check::startup_check(cfg.whisper_enabled, &cfg.whisper_model);
     }
 
     // 其余命令：先确保登录凭证有效，并刷新课程相关字段
@@ -1029,12 +1041,14 @@ async fn cmd_group(session: &Session, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `probe`：未适配题型探针报告（默认干跑；--submit 真实提交一次取服务端响应）。
+/// `probe`：未适配题型探针报告 + 脱敏 HTTP 记录（默认干跑；--submit 真实提交一次取服务端响应；--raw 额外导出凭证）。
 async fn cmd_probe(session: &Session, args: &[String]) -> Result<()> {
     let (all_unknown, rest) = split_flag(args, "--all-unknown");
     let (submit, rest) = split_flag(&rest, "--submit");
     let (bundle, rest) = split_flag(&rest, "--bundle");
     let (force, rest) = split_flag(&rest, "--force");
+    let (raw, rest) = split_flag(&rest, "--raw");
+    let (understand_risks, rest) = split_flag(&rest, "--i-understand-risks");
     let (limit_arg, rest) = extract_flag_value(&rest, "--limit");
     let limit: usize = match limit_arg {
         Some(v) => v.trim().parse().context("--limit 需要正整数")?,
@@ -1044,15 +1058,44 @@ async fn cmd_probe(session: &Session, args: &[String]) -> Result<()> {
         if submit {
             anyhow::bail!("--all-unknown 不能与 --submit 同用（避免批量真实提交）");
         }
+        if raw {
+            anyhow::bail!("--all-unknown 不能与 --raw 同用（避免批量导出凭证）");
+        }
         return probe_all_unknown(session, bundle, limit).await;
     }
     let group_id = rest.first().map(|s| s.as_str()).unwrap_or_default();
     if group_id.is_empty() {
         anyhow::bail!(
-            "用法: UnipusAI probe <groupId> [--submit] [--bundle] [--force]\n  或: UnipusAI probe --all-unknown [--bundle] [--limit N]"
+            "用法: UnipusAI probe <groupId> [--submit] [--bundle] [--force] [--raw]\n  或: UnipusAI probe --all-unknown [--bundle] [--limit N]"
         );
     }
-    probe_one(session, group_id, submit, bundle, force).await
+    if raw {
+        confirm_raw_export(understand_risks)?;
+    }
+    probe_one(session, group_id, submit, bundle, force, raw).await
+}
+
+/// `--raw` 会写真实凭证，必须让用户明确确认。
+fn confirm_raw_export(understand_risks: bool) -> Result<()> {
+    println!("\n[警告] --raw 将把真实 cookie/jwt/refresh_token/密码/open_id 写入本地文件。");
+    println!("       文件位于 reports/private/，仅用于本地排查；禁止提交、上传或分享。");
+    println!("       使用后请尽快删除。\n");
+    if understand_risks {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("非交互环境使用 --raw 需同时加 --i-understand-risks");
+    }
+    print!("输入 YES 继续：");
+    std::io::stdout().flush().context("刷新控制台失败")?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("读取确认输入失败")?;
+    if line.trim() != "YES" {
+        anyhow::bail!("已取消 raw 导出");
+    }
+    Ok(())
 }
 
 async fn probe_one(
@@ -1061,6 +1104,7 @@ async fn probe_one(
     submit: bool,
     bundle: bool,
     force: bool,
+    raw: bool,
 ) -> Result<()> {
     use UnipusAI::probe::{self, ReportMeta};
 
@@ -1114,19 +1158,54 @@ async fn probe_one(
     };
 
     let mut submit_response = None;
+    let mut http_capture = UnipusAI::probe::HttpCapture::default();
     if submit && let Some(p) = &payload {
         let body = serde_json::to_string(p)?;
+        let started = std::time::Instant::now();
         let (status, text) = session
             .post_raw(UnipusAI::api::session::submit_url(), &body)
             .await?;
-        let resp: serde_json::Value = serde_json::from_str(&text)
-            .unwrap_or_else(|_| serde_json::json!({"http_status": status.as_u16(), "body": text}));
+        http_capture.status = Some(status.as_u16());
+        http_capture.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        let resp: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+            serde_json::json!({"http_status": status.as_u16(), "body": text.clone()})
+        });
+        http_capture.body = Some(text);
         println!(
             "[probe] 提交响应 HTTP {}: {}",
             status,
             summarize_submit_response(&resp)
         );
         submit_response = Some(resp);
+    }
+
+    let http_note = match (submit, payload.is_some()) {
+        (true, true) => "手动 probe --submit（真实提交）",
+        (true, false) => "手动 probe --submit（无载荷，未提交）",
+        (false, _) => "手动 probe 干跑（未提交）",
+    };
+    let redacted_http = probe::write_http_export(
+        session,
+        group_id,
+        payload.as_ref(),
+        &http_capture,
+        false,
+        http_note,
+    )?;
+    println!("[probe] 脱敏 HTTP 记录: {}", redacted_http.display());
+    if raw {
+        let raw_http = probe::write_http_export(
+            session,
+            group_id,
+            payload.as_ref(),
+            &http_capture,
+            true,
+            http_note,
+        )?;
+        println!(
+            "[probe] 原始凭证记录: {}（含真实凭证，禁止提交/上传/分享，使用后删除）",
+            raw_http.display()
+        );
     }
 
     let bundle_hits = if bundle {
@@ -1256,6 +1335,17 @@ async fn probe_all_unknown(session: &Session, bundle: bool, limit: usize) -> Res
                 None,
                 &hits,
             )?;
+            match probe::write_http_export(
+                session,
+                &task.group_id,
+                payload.as_ref(),
+                &probe::HttpCapture::default(),
+                false,
+                "probe --all-unknown 干跑（未提交）",
+            ) {
+                Ok(http_path) => println!("  -> 脱敏 HTTP: {}", http_path.display()),
+                Err(e) => println!("  ! 写脱敏 HTTP 记录失败: {:#}", e),
+            }
             reported += 1;
             println!("  -> {}（{}）", path.display(), un.type_name);
         }
@@ -1453,13 +1543,16 @@ fn print_help() {
       本地求解指定任务组（不提交，用于调试；讨论题显示草稿与讨论区状态，单词卡显示词表）
       已通过任务默认只做解析预览（不调用 LLM），--force 强制生成
 
-  probe <groupId> [--submit] [--bundle] [--force]
+  probe <groupId> [--submit] [--bundle] [--force] [--raw]
       生成未适配题型探针报告（reports/<题型>__<groupId>.md：解密全文/解析对照/提交载荷/适配清单）
       默认干跑不提交；--submit 用通用兜底答案真实提交一次并记录服务端响应（已通过任务需 --force）
       --bundle 额外检索 ucontent 前端 bundle 中的题型线索
+      默认同时写脱敏 HTTP 记录 reports/http/<groupId>.json（不含 cookie/token/答案）
+      --raw 额外写含真实凭证的原始记录 reports/private/<groupId>.json，需二次确认，禁止分享
 
   probe --all-unknown [--bundle] [--limit N]
       从当前账号数据库筛选未通过且题型未知的任务组，批量生成报告（不提交；默认最多检查 20 组）
+      每组同时写脱敏 HTTP 记录；--raw 不适用于批量扫描
 
   test-types
       每种题型抽一题测试答题链路（不提交）
@@ -1504,6 +1597,7 @@ fn print_help() {
   --force       dump-text 清空并全量重新生成；group/debug 忽略“已通过”跳过、强制重做/生成；login 强制重登
   --submit      probe 真实提交一次以获取服务端判分响应（仅未通过任务；已通过需配合 --force）
   --bundle      probe 额外检索 ucontent 前端 bundle（题型枚举/组件线索）
+  --raw         probe 额外导出原始凭证记录（reports/private/，需输入 YES 或加 --i-understand-risks）
   --all-unknown probe 批量扫描未适配题型；--limit 指定最多检查组数（默认 20）
   <unitId...>   只处理指定单元（可多个），省略则处理全部单元
 
@@ -1517,12 +1611,15 @@ fn print_help() {
   UnipusAI group 6bbb307f30d1b1e
   UnipusAI debug 6bbb307f30d1b1e
   UnipusAI probe 656ec937600159e --bundle
+  UnipusAI probe 656ec937600159e --raw
   UnipusAI probe --all-unknown --limit 10
   UnipusAI dump-text --force
   UnipusAI chaoxing login
   UnipusAI zhihuishu video --step 100000 --sleep 0 --gap 3
 
 说明:
+  启动环境检查: TUI 与 run/group/debug/test-types/dump-text/transcribe/probe --submit 会检查
+  FFmpeg/Whisper 模型；下载前询问，Windows 可自动安装 FFmpeg 到用户目录，macOS/Linux 只提示命令。
   config.json 推荐只填 username/password（自动登录并刷新 cookie/open_id，24h 内不重复登录）；
   也可继续使用 cookie（含 jwt=）方式。class_id/curricula_id/u_school/publish_version 每次启动
   自动从接口刷新，x_annotator_auth_token 由程序本地签发（1 年有效，剩余 <30 天自动续签），
@@ -1540,19 +1637,10 @@ fn print_hello() -> Result<()> {
         println!("{}", title.to_string().cyan());
     }
     println!("{}","UnipusAI_v3.7\n\t\t\t--by Zzj\nU校园AI版自动刷题脚本".truecolor(255, 153, 255).bold());
-    println!("{}",r#"v3.7更新日志
-        - TUI 改为多平台标签页（F1 U校园 / F2 学习通 / F3 知到），各平台独立运行、互不干扰
-        - 学习通作答结果落库并按账号隔离；视频任务搬进 TUI（v 补报、Esc 取消）
-        - 新增 llm_votes 配置：同一题多次作答取多数，平票带候选再问一次
-        - 新增 zhihuishu 平台：章节/作业列表、视频学时上报；支持账号密码登录（自动开浏览器过验证码）
-        - 知到作业提交因服务端新增滑块验证**暂时停用**（提示“暂不可用”），避免误交 0 分
-        - 修复学习通视频上报 403（dtoken 轮换需每次重新获取）
-        - 数据库改为每个平台一个库，库内按账号隔离
-        - 配置按平台拆分（unipusai/chaoxing 子对象 + 顶层公共配置），旧配置自动迁移
-        - 新增学习通平台模块与 chaoxing 命令（登录/课程/章节/任务点/视频/测验，实验性）
+    println!("{}",r#"v3.8更新日志
         - 新增**未适配题型探针报告**：run/group/TUI 遇到未适配题型自动生成 reports/ 报告并跳过提交；新增 probe 命令（--submit/--bundle/--all-unknown），并修复无引号 script src 解析
-        - 新增**提交得分展示**：CLI 每次提交后打印 `[SCORE] ... 提交后得分 100%（各题 …）`；TUI 顶栏实时显示最近一次得分（按课程持久化到数据库，重启/换课后自动恢复）
-        - 修复若干 panic：cookie/open_id 等配置含换行等控制字符时启动崩溃（改为跳过并告警）、非 ASCII 日志文件名清理、中文 annotator 密钥展示、TUI 设置项索引越界"#.green()
+        - probe 默认写脱敏 HTTP 记录 reports/http/<groupId>.json；新增 --raw 原样导出当前 U 校园平台凭证到 reports/private/，需二次确认，禁止分享
+        - 新增启动环境检查：FFmpeg/Whisper 模型缺失时提示；下载前询问，Windows 可自动安装 FFmpeg 并写入用户 PATH，macOS/Linux 只打印安装命令；模型下载失败/过慢自动切换 hf-mirror"#.green()
     );
     println!("{}","提示：如果你现在用的是v3.4及以前的config.json,请按v3.6及以后版本的config.example.json补全字段（新增username/password、annotator_*等）".bright_magenta().bold());
     println!("{}","本软件完全免费，并且在https://github.com/Zzj-klwgxdz/UnipusAI上开源，作者未授权给任何人售卖。如果你是通过购买获得的，请立刻退货，并向平台举报".yellow().bold());

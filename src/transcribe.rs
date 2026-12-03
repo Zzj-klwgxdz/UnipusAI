@@ -16,21 +16,6 @@ fn sha1(s: &str) -> String {
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn which(cmd: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(cmd);
-        if cand.is_file() {
-            return Some(cand);
-        }
-        let exe = dir.join(format!("{}.exe", cmd));
-        if exe.is_file() {
-            return Some(exe);
-        }
-    }
-    None
-}
-
 /// 下载媒体文件，返回本地路径。
 async fn download_media(session: &Session, url: &str, dest: &PathBuf) -> Result<()> {
     if dest.is_file() && dest.metadata().map(|m| m.len()).unwrap_or(0) > 1000 {
@@ -46,7 +31,12 @@ async fn download_media(session: &Session, url: &str, dest: &PathBuf) -> Result<
 
 /// 用 ffmpeg 从媒体文件提取 16k 单声道 wav。
 fn extract_wav(media: &PathBuf, wav: &PathBuf) -> Result<()> {
-    let ffmpeg = which("ffmpeg").ok_or_else(|| anyhow::anyhow!("未找到 ffmpeg"))?;
+    let ffmpeg = crate::env_check::ffmpeg_path().ok_or_else(|| {
+        anyhow::anyhow!(
+            "未找到 ffmpeg，请先安装：{}",
+            crate::env_check::ffmpeg_install_hint()
+        )
+    })?;
     let out = std::process::Command::new(ffmpeg)
         .arg("-y")
         .arg("-i")
@@ -116,69 +106,24 @@ fn whisper_infer(wav: &PathBuf, model: &str, language: &str) -> Result<String> {
 }
 
 /// 从 HuggingFace Hub 下载/复用 whisper 模型并加载。
-/// 走 `HF_ENDPOINT`（如国内镜像 hf-mirror.com），默认官方 huggingface.co。
+/// 支持 `HF_ENDPOINT`（如国内镜像 hf-mirror.com），默认官方 huggingface.co。
 /// 模型文件缓存到 `~/.cache/whisper-candle/`（HF_HOME 可覆盖）。
 fn load_whisper_model(
     model: &str,
     device: &candle_core::Device,
 ) -> Result<whisper_core::WhisperModel> {
-    use std::io::Read;
+    let model_dir = crate::env_check::ensure_model_files(model)
+        .with_context(|| format!("准备 whisper 模型 {model} 失败"))?;
 
-    let which: whisper_core::WhichModel = model
-        .parse()
-        .with_context(|| format!("未知 whisper 模型: {model}"))?;
-    let repo = which.hf_repo();
-    let endpoint =
-        std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".to_string());
-
-    let cache_root = std::env::var_os("HF_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_CACHE_HOME").map(|p| PathBuf::from(p).join("huggingface"))
-        })
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|p| PathBuf::from(p).join(".cache").join("huggingface"))
-        })
-        .or_else(|| {
-            std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache").join("huggingface"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".whisper_cache"));
-    let model_dir = cache_root
-        .join("whisper-candle")
-        .join(repo.replace('/', "__"));
-    std::fs::create_dir_all(&model_dir).ok();
-
-    let fetch = |filename: &str| -> Result<Option<PathBuf>> {
-        let dest = model_dir.join(filename);
-        if dest.is_file() && dest.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
-            return Ok(Some(dest));
-        }
-        let url = format!("{}/{}/resolve/main/{}", endpoint, repo, filename);
-        log::info!("下载 whisper 模型文件: {url}");
-        let resp = ureq::get(&url)
-            .call()
-            .with_context(|| format!("下载 {} 失败", url))?;
-        let mut bytes: Vec<u8> = Vec::new();
-        resp.into_reader()
-            .read_to_end(&mut bytes)
-            .context("读取模型响应失败")?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        std::fs::write(&dest, &bytes)
-            .with_context(|| format!("保存模型文件失败: {}", dest.display()))?;
-        Ok(Some(dest))
-    };
-
-    let config = fetch("config.json")?.ok_or_else(|| anyhow::anyhow!("下载 config.json 为空"))?;
-    let weights = fetch("model.safetensors")?
-        .ok_or_else(|| anyhow::anyhow!("下载 model.safetensors 为空"))?;
-    let generation_config = fetch("generation_config.json")?;
+    let config = model_dir.join("config.json");
+    let weights = model_dir.join("model.safetensors");
+    let generation_config = model_dir.join("generation_config.json");
 
     let mut loaded = whisper_core::WhisperModel::load(&config, &weights, device)?;
-    if let Some(gc) = generation_config {
-        loaded.set_alignment_heads_from_file(&gc)?;
+    if generation_config.is_file()
+        && let Err(e) = loaded.set_alignment_heads_from_file(&generation_config)
+    {
+        log::warn!("读取 generation_config.json 失败，跳过对齐头: {e:#}");
     }
     Ok(loaded)
 }

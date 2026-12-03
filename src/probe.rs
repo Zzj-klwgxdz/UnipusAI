@@ -4,13 +4,17 @@ use crate::api::session::{Session, content_url, submit_url};
 use crate::api::submit::{ModuleAnsw, build_answer_payload, empty_answers};
 use crate::solve::is_known_reply_type;
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// 未适配题型报告目录（相对工作目录）。
 pub const REPORT_DIR: &str = "reports";
+/// 默认脱敏 HTTP 记录目录。
+pub const HTTP_DIR: &str = "reports/http";
+/// `--raw` 原始凭证记录目录（仅本地排查，禁止分享）。
+pub const PRIVATE_DIR: &str = "reports/private";
 /// ucontent 前端入口（用于人工复现题目）。
 const PAGE_URL: &str = "https://ucontent.unipus.cn/_explorationpc_default/pc.html";
 /// 报告中单段 JSON 的最大字符数。
@@ -162,6 +166,308 @@ pub fn payload_with_answers(
 ) -> Option<Value> {
     let s = build_answer_payload(session, group_id, modules).ok()?;
     serde_json::from_str(&s).ok()
+}
+
+/// 一次 probe 的 HTTP 响应捕获（干跑时全为 None）。
+#[derive(Debug, Clone, Default)]
+pub struct HttpCapture {
+    pub status: Option<u16>,
+    pub elapsed_ms: Option<u64>,
+    pub body: Option<String>,
+}
+
+/// 默认脱敏 HTTP 记录路径：`reports/http/<group_id>.json`。
+pub fn http_export_path(group_id: &str) -> PathBuf {
+    Path::new(HTTP_DIR).join(format!("{}.json", sanitize(group_id)))
+}
+
+/// `--raw` 原始凭证记录路径：`reports/private/<group_id>.json`。
+pub fn raw_export_path(group_id: &str) -> PathBuf {
+    Path::new(PRIVATE_DIR).join(format!("{}.json", sanitize(group_id)))
+}
+
+/// 构造 HTTP 记录：`raw=false` 脱敏，`raw=true` 原样（含当前 U 校园平台凭证）。
+pub fn build_http_export(
+    session: &Session,
+    group_id: &str,
+    payload: Option<&Value>,
+    capture: &HttpCapture,
+    raw: bool,
+    note: &str,
+) -> Value {
+    let headers = headers_json(&session.request_headers_snapshot(), raw);
+    let body = match payload {
+        Some(p) if raw => p.clone(),
+        Some(p) => redact_json(p),
+        None => Value::Null,
+    };
+    let warning = if raw {
+        "包含真实 cookie/jwt/refresh_token/密码/open_id；禁止提交、上传或分享"
+    } else {
+        "已脱敏；分享前仍请人工检查"
+    };
+
+    let mut obj = Map::new();
+    obj.insert("schema".to_string(), json!("unipusai-probe-http/v1"));
+    obj.insert(
+        "generated_at".to_string(),
+        json!(crate::db::now_local_string()),
+    );
+    obj.insert("group_id".to_string(), json!(group_id));
+    obj.insert("warning".to_string(), json!(warning));
+    obj.insert("note".to_string(), json!(note));
+    if raw {
+        obj.insert("credentials".to_string(), credentials_json(session));
+    }
+    obj.insert(
+        "request".to_string(),
+        json!({
+            "method": "POST",
+            "url": submit_url(),
+            "headers": headers,
+            "body": body,
+        }),
+    );
+    obj.insert(
+        "response".to_string(),
+        response_json(capture, raw),
+    );
+    Value::Object(obj)
+}
+
+/// 写默认脱敏记录或 `--raw` 原始记录。
+pub fn write_http_export(
+    session: &Session,
+    group_id: &str,
+    payload: Option<&Value>,
+    capture: &HttpCapture,
+    raw: bool,
+    note: &str,
+) -> Result<PathBuf> {
+    let value = build_http_export(session, group_id, payload, capture, raw, note);
+    let path = if raw {
+        raw_export_path(group_id)
+    } else {
+        http_export_path(group_id)
+    };
+    write_json_file(&path, &value, raw)?;
+    Ok(path)
+}
+
+fn headers_json(headers: &[(String, String)], raw: bool) -> Value {
+    let mut obj = Map::new();
+    for (name, value) in headers {
+        let value = if raw || !is_sensitive_header(name) {
+            value.clone()
+        } else {
+            "***".to_string()
+        };
+        obj.insert(name.clone(), Value::String(value));
+    }
+    Value::Object(obj)
+}
+
+fn credentials_json(session: &Session) -> Value {
+    let unipusai =
+        serde_json::to_value(&session.cfg().unipusai).unwrap_or(Value::Null);
+    let auth = session.auth_snapshot();
+    json!({
+        "unipusai": unipusai,
+        "runtime": {
+            "jwt": auth.jwt,
+            "cookie": auth.cookie,
+            "open_id": auth.open_id,
+            "refresh_token": auth.refresh_token,
+            "annotator": auth.annotator,
+            "jwt_expire": auth.jwt_expire,
+            "rt_expire": auth.rt_expire,
+        }
+    })
+}
+
+fn response_json(capture: &HttpCapture, raw: bool) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "status".to_string(),
+        capture.status.map(|s| json!(s)).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "elapsed_ms".to_string(),
+        capture
+            .elapsed_ms
+            .map(|ms| json!(ms))
+            .unwrap_or(Value::Null),
+    );
+    let Some(body) = capture.body.as_deref() else {
+        obj.insert("json".to_string(), Value::Null);
+        return Value::Object(obj);
+    };
+    match serde_json::from_str::<Value>(body) {
+        Ok(v) => {
+            obj.insert(
+                "json".to_string(),
+                if raw { v } else { redact_json(&v) },
+            );
+            if raw {
+                obj.insert("body".to_string(), json!(body));
+            }
+        }
+        Err(_) => {
+            if raw {
+                obj.insert("body".to_string(), json!(body));
+            } else {
+                let preview = crate::api::parser::truncate_text(body, 2000);
+                obj.insert(
+                    "body_preview".to_string(),
+                    json!(redact_text(&preview)),
+                );
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+fn write_json_file(path: &Path, value: &Value, private: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建 HTTP 记录目录 {} 失败", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(value).context("序列化 HTTP 记录失败")?;
+    std::fs::write(path, text)
+        .with_context(|| format!("写入 HTTP 记录 {} 失败", path.display()))?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let perm = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, perm)
+            .with_context(|| format!("设置私有文件权限 {} 失败", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    Ok(())
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cookie"
+            | "authorization"
+            | "x-annotator-auth-token"
+            | "u-openid"
+            | "x-csrftoken"
+            | "set-cookie"
+    )
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "openid"
+            | "open_id"
+            | "cookie"
+            | "authorization"
+            | "x-annotator-auth-token"
+            | "x_annotator_auth_token"
+            | "refresh_token"
+            | "refreshtoken"
+            | "password"
+            | "username"
+            | "token"
+            | "access_token"
+            | "accesstoken"
+            | "jwt"
+            | "phone"
+            | "mobile"
+            | "sessionid"
+            | "session_id"
+    )
+}
+
+/// 递归脱敏：敏感键替换为 `***`；`answer`/`thirdPartyJudges` 保留结构、隐藏作答值。
+fn redact_json(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map {
+                let redacted = if is_sensitive_key(k) {
+                    Value::String("***".to_string())
+                } else if k == "answer" {
+                    redact_answer_value(val)
+                } else if k == "thirdPartyJudges" {
+                    redact_judges_value(val)
+                } else {
+                    redact_json(val)
+                };
+                out.insert(k.clone(), redacted);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json).collect()),
+        _ => v.clone(),
+    }
+}
+
+fn redact_answer_value(v: &Value) -> Value {
+    let Some(s) = v.as_str() else {
+        return Value::String("__redacted__".to_string());
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(s) else {
+        return Value::String("__redacted__".to_string());
+    };
+    redact_answer_json(&mut parsed);
+    Value::String(
+        serde_json::to_string(&parsed)
+            .unwrap_or_else(|_| "\"__redacted__\"".to_string()),
+    )
+}
+
+fn redact_answer_json(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if k == "value" {
+                    *val = json!(["__redacted__"]);
+                } else {
+                    redact_answer_json(val);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_answer_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_judges_value(v: &Value) -> Value {
+    let Some(s) = v.as_str() else {
+        return Value::String("__redacted__".to_string());
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(s) else {
+        return Value::String("__redacted__".to_string());
+    };
+    if let Some(arr) = parsed.as_array_mut() {
+        for item in arr {
+            if let Some(obj) = item.as_object_mut()
+                && let Some(value) = obj.get_mut("value")
+            {
+                *value = Value::String("__redacted__".to_string());
+            }
+        }
+    }
+    Value::String(
+        serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string()),
+    )
+}
+
+fn redact_text(s: &str) -> String {
+    let re = regex::Regex::new(
+        r#"(?i)(jwt|token|cookie|authorization|refresh_token|password)(["']?\s*[:=]\s*["']?)([^"&\s;,}]+)"#,
+    )
+    .expect("HTTP 脱敏正则应可编译");
+    re.replace_all(s, "$1$2***").to_string()
 }
 
 /// 未适配类型无法正常求解：用现有通用兜底（逐子题选择/占位）生成答案，
@@ -826,5 +1132,159 @@ mod tests {
         assert!(p.to_string_lossy().ends_with("multiFileUpload__656ec937600159e.md"));
         assert_eq!(sanitize("a/b c"), "a_b_c");
         assert_eq!(sanitize(""), "unknown");
+    }
+
+    fn test_session() -> Session {
+        let mut cfg = crate::config::Config::default();
+        cfg.unipusai.cookie = "jwt=secret-jwt; a=1".into();
+        cfg.unipusai.authorization = "secret-auth".into();
+        cfg.unipusai.x_annotator_auth_token = "secret-annotator".into();
+        cfg.unipusai.open_id = "secret-openid".into();
+        cfg.unipusai.username = "secret-user".into();
+        cfg.unipusai.password = "secret-pass".into();
+        cfg.unipusai.refresh_token = "secret-refresh".into();
+        cfg.unipusai.course_id = "course-v2:test".into();
+        cfg.unipusai.publish_version = "1".into();
+        Session::new(cfg, PathBuf::from("config.json")).expect("测试 Session")
+    }
+
+    fn sample_http_payload() -> Value {
+        json!({
+            "courseId": "course-v2:test",
+            "groupId": "g1",
+            "openId": "secret-openid",
+            "quesDatas": [{
+                "instanceId": "m1",
+                "answer": "{\"value\":[],\"children\":[{\"value\":[\"secret-answer\"],\"isDone\":true}],\"progress\":{},\"record\":{\"url\":\"\"}}",
+                "context": "{\"state\":\"submitted\"}",
+                "contextVersion": 1,
+                "answerVersion": 1
+            }],
+            "thirdPartyJudges": "[{\"value\":\"secret-answer\",\"reply_type\":\"text-area\"}]",
+            "submitType": 1,
+            "hideLoading": false,
+            "version": "default"
+        })
+    }
+
+    #[test]
+    fn http_export_redacts_credentials_and_answers() {
+        let session = test_session();
+        let payload = sample_http_payload();
+        let capture = HttpCapture {
+            status: Some(200),
+            elapsed_ms: Some(12),
+            body: Some(
+                r#"{"code":110004,"message":"教程类型异常","token":"secret-response-token"}"#
+                    .to_string(),
+            ),
+        };
+        let v = build_http_export(&session, "g1", Some(&payload), &capture, false, "test");
+        let text = serde_json::to_string(&v).expect("序列化");
+        for secret in [
+            "secret-jwt",
+            "secret-auth",
+            "secret-annotator",
+            "secret-openid",
+            "secret-user",
+            "secret-pass",
+            "secret-refresh",
+            "secret-answer",
+            "secret-response-token",
+        ] {
+            assert!(!text.contains(secret), "脱敏结果不应包含 {}", secret);
+        }
+        assert_eq!(v["request"]["headers"]["cookie"], "***");
+        assert_eq!(v["request"]["headers"]["authorization"], "***");
+        assert_eq!(v["request"]["body"]["openId"], "***");
+        let answer = v["request"]["body"]["quesDatas"][0]["answer"]
+            .as_str()
+            .expect("answer 应为字符串");
+        assert!(answer.contains("__redacted__"));
+        assert!(!answer.contains("secret-answer"));
+        let judges = v["request"]["body"]["thirdPartyJudges"]
+            .as_str()
+            .expect("thirdPartyJudges 应为字符串");
+        assert!(judges.contains("__redacted__"));
+        assert!(!judges.contains("secret-answer"));
+        assert_eq!(v["response"]["json"]["token"], "***");
+        assert_eq!(v["request"]["body"]["courseId"], "course-v2:test");
+        assert_eq!(v["request"]["body"]["groupId"], "g1");
+        assert!(v.get("credentials").is_none());
+    }
+
+    #[test]
+    fn raw_http_export_keeps_current_platform_credentials() {
+        let session = test_session();
+        let payload = sample_http_payload();
+        let capture = HttpCapture {
+            status: Some(200),
+            elapsed_ms: Some(5),
+            body: Some(r#"{"code":0,"data":{"token":"secret-response-token"}}"#.to_string()),
+        };
+        let v = build_http_export(&session, "g1", Some(&payload), &capture, true, "test");
+        assert_eq!(v["request"]["headers"]["cookie"], "jwt=secret-jwt; a=1");
+        assert_eq!(v["request"]["body"]["openId"], "secret-openid");
+        let answer = v["request"]["body"]["quesDatas"][0]["answer"]
+            .as_str()
+            .expect("answer 应为字符串");
+        assert!(answer.contains("secret-answer"));
+        assert_eq!(v["response"]["json"]["data"]["token"], "secret-response-token");
+        assert_eq!(v["credentials"]["unipusai"]["password"], "secret-pass");
+        assert_eq!(v["credentials"]["runtime"]["jwt"], "secret-jwt");
+    }
+
+    #[test]
+    fn http_export_redacts_non_json_preview() {
+        let session = test_session();
+        let capture = HttpCapture {
+            status: Some(500),
+            elapsed_ms: Some(3),
+            body: Some("<html>jwt=secret-jwt&token=secret-token</html>".to_string()),
+        };
+        let v = build_http_export(&session, "g1", None, &capture, false, "test");
+        let preview = v["response"]["body_preview"]
+            .as_str()
+            .expect("应有 body_preview");
+        assert!(!preview.contains("secret-jwt"));
+        assert!(!preview.contains("secret-token"));
+        assert!(preview.contains("jwt=***"));
+        assert!(v["response"]["status"] == 500);
+    }
+
+    #[test]
+    fn http_export_paths_are_under_reports() {
+        assert_eq!(http_export_path("a/b"), Path::new("reports/http/a_b.json"));
+        assert_eq!(
+            raw_export_path("a/b"),
+            Path::new("reports/private/a_b.json")
+        );
+    }
+
+    #[test]
+    fn write_http_export_creates_redacted_and_raw_files() {
+        let session = test_session();
+        let payload = sample_http_payload();
+        let group = format!("probe-test-{}", std::process::id());
+        let capture = HttpCapture {
+            status: Some(200),
+            elapsed_ms: Some(1),
+            body: Some("{}".to_string()),
+        };
+        let redacted =
+            write_http_export(&session, &group, Some(&payload), &capture, false, "test")
+                .expect("写脱敏记录");
+        let raw = write_http_export(&session, &group, Some(&payload), &capture, true, "test")
+            .expect("写原始记录");
+
+        let redacted_text = std::fs::read_to_string(&redacted).expect("读脱敏记录");
+        assert!(!redacted_text.contains("secret-pass"));
+        assert!(!redacted_text.contains("secret-answer"));
+        let raw_text = std::fs::read_to_string(&raw).expect("读原始记录");
+        assert!(raw_text.contains("secret-pass"));
+        assert!(raw_text.contains("secret-answer"));
+
+        let _ = std::fs::remove_file(redacted);
+        let _ = std::fs::remove_file(raw);
     }
 }
