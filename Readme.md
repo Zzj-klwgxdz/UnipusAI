@@ -46,8 +46,8 @@ U 校园与学习通的网络请求由程序直接完成，不依赖浏览器或
 
 ### 1. 获取程序和安装依赖
 
-- 直接下载 Release（Windows x64）。
-- 或从源码构建（需要 Rust 工具链）：
+- 直接下载 Release（仅Windows x64），可能非最新版
+- 或从源码构建（需要 [Rust 工具链](https://rust-lang.org/zh-CN/)）(推荐，最新版本)：
 
 ```bash
 git clone https://github.com/Zzj-klwgxdz/UnipusAI.git
