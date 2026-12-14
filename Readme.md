@@ -1,6 +1,7 @@
 # UnipusAI —— U 校园 AI 版刷课工具
 本项目和原 Python版（v2.4）U校园AI版刷课脚本是同一个仓库，但是推翻了Selenium浏览器自动化方案，改为**Rust HTTP请求方案**：
 不需要浏览器、不需要 WebDriver，原生 HTTP 实现，终端CLI或TUI界面支持跨平台，更轻量、更快、更稳定
+## 使用教程：[点击下载](https://pan.baidu.com/s/1cC3_B8EHXPwbAoqbiNWZfQ?pwd=pfc8)
 > 原 Python 版本（`Unipus_v2.4.py`、`AudioRecognizer.py`、`EnvironmentChecker.py` 等）已归档到v2.4分支。
 - 如想用浏览器自动化方案请看[v2.4分支（bug较多）](https://github.com/Zzj-klwgxdz/UnipusAI/tree/v2.4)或者[这个（更推荐）](https://github.com/YSJohnson/UnipusAI-Helper),这个项目继承了原python版本的主要功能，并优化了用户体验
  - 该项目在测试阶段，可能存在诸多问题，欢迎各位到issue留言
